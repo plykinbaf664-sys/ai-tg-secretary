@@ -1,0 +1,12 @@
+**/node_modules/
+.agent/tooling/smoke/
+.env
+.env.*
+!.env.example
+.secrets/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+.worktrees/
