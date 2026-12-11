@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!alembic.ini
+!tg_secretary/
+!tg_secretary/**/*.py
+!migrations/
+!migrations/versions/
+!migrations/**/*.py

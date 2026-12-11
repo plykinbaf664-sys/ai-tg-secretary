@@ -1,0 +1,20 @@
+services:
+  app:
+    environment:
+      STORAGE_DATA_DIRECTORY: ${POSTGRES_DATA_DIR:?Set canonical encrypted PGDATA directory}
+      STORAGE_PROOF_FILE: /storage-proof/storage-proof.json
+      STORAGE_MARKER: /storage-anchor/marker
+      STORAGE_PUBLIC_KEY: ${STORAGE_PUBLIC_KEY:?Set independently trusted Ed25519 public key}
+    volumes:
+      - type: bind
+        source: ${STORAGE_PROOF_DIR:?Set existing signed storage proof directory}
+        target: /storage-proof
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POSTGRES_DATA_DIR:?Set verified PostgreSQL directory}/.v1-storage
+        target: /storage-anchor
+        read_only: true
+        bind:
+          create_host_path: false

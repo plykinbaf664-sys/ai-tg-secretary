@@ -1,0 +1,22 @@
+version: 1
+change: tg-ai-secretary-v1
+phase: implementing
+ambiguity: low
+complexity: high
+implementation_path: superpowers
+execution_method: subagent
+workspace: worktree
+origin_branch: main
+origin_workspace_path: C:/Users/User/ai-tg-secretary
+origin_workspace_mode: current-branch
+implementation_workspace_path: C:/Users/User/ai-tg-secretary/.worktrees/tg-ai-secretary-v1
+plan: docs/superpowers/plans/2026-12-11-tg-ai-secretary-v1.md
+handoff_context: openspec/changes/tg-ai-secretary-v1/.onespec.yaml
+handoff_purpose: proposal
+handoff_summary: 'proposal handoff from 8 file(s); primary artifact: openspec/changes/tg-ai-secretary-v1/proposal.md'
+handoff_hash: 4b7a6e341ad66ce798f2fb3d7b473f7da66b40505c9c8e12bf80d02a8f11a979
+touched_files_b64: null
+review_result: pending
+archive: pending
+created_at: 2026-12-11
+updated_at: 2026-12-11T16:14:03Z

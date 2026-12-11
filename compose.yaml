@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_secretary}
+      POSTGRES_USER: bootstrap_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set PostgreSQL bootstrap password}
+      POSTGRES_APP_USER: ${POSTGRES_USER:-ai_secretary}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_PASSWORD:?Set application password}
+      POSTGRES_MIGRATION_PASSWORD: ${POSTGRES_MIGRATION_PASSWORD:?Set migration password}
+    volumes:
+      - type: bind
+        source: ${POSTGRES_DATA_DIR:?Set existing encrypted PostgreSQL directory}
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./docker/10-roles.sql.sh
+        target: /docker-entrypoint-initdb.d/10-roles.sql.sh
+        read_only: true
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U bootstrap_admin -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set migration DSN}
+    depends_on:
+      db:
+        condition: service_healthy
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set app DSN}
+      POSTGRES_ADMIN_PASSWORD: ""
+      POSTGRES_MIGRATION_PASSWORD: ""
+      POSTGRES_PASSWORD: ""
+      MIGRATION_DATABASE_URL: ""
+      LISTEN_HOST: "0.0.0.0"
+      LISTEN_PORT: "8080"
+      ERASURE_REGISTER: /state/erasures.age-log
+    ports:
+      - "127.0.0.1:${LISTEN_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${ERASURE_HOST_DIR:?Set existing erasure register directory}
+        target: /state
+        bind:
+          create_host_path: false
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/live', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 4
