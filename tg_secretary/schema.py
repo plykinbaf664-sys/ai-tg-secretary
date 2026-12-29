@@ -56,6 +56,23 @@ class Chat(Base):
     batch_ids: Mapped[list] = mapped_column(JSON, default=list)
     seen: Mapped[bool] = mapped_column(Boolean, default=False)
     replied: Mapped[bool] = mapped_column(Boolean, default=False)
+    revenue_opted_out: Mapped[bool] = mapped_column(Boolean, default=False)
+    revenue_disclosed_at: Mapped[datetime | None] = mapped_column(time_type)
+
+
+class RevenueCommand(Base):
+    __tablename__ = "revenue_commands"
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    command_id: Mapped[str] = mapped_column(String(36), unique=True)
+    chat_id: Mapped[str] = mapped_column(ForeignKey("chats.id", ondelete="CASCADE"), index=True)
+    action: Mapped[str] = mapped_column(String(24))
+    payload: Mapped[dict] = mapped_column(JSON)
+    source_message: Mapped[int | None] = mapped_column(BigInteger)
+    depends_on: Mapped[str | None] = mapped_column(String(36))
+    catalogue_version: Mapped[str | None] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16))
+    created: Mapped[datetime] = mapped_column(time_type)
+    due: Mapped[datetime] = mapped_column(time_type)
 
 
 class Event(Base):
@@ -127,6 +144,7 @@ class Draft(Base):
     attempt_at: Mapped[datetime | None] = mapped_column(time_type)
     provider_id: Mapped[int | None] = mapped_column(BigInteger)
     approved_hash: Mapped[str | None] = mapped_column(String(64))
+    revenue_catalogue: Mapped[str | None] = mapped_column(String(64))
     owner_delivery: Mapped[str | None] = mapped_column(String(16))
     owner_due: Mapped[datetime | None] = mapped_column(time_type)
     owner_retries: Mapped[int] = mapped_column(Integer, default=0)

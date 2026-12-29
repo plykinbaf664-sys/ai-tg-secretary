@@ -119,6 +119,9 @@ def clean(store, now, *, chat_id=None, lead_id=None, retire=False, restore=False
                 marks.append(register.mark_chat(chat.owner, chat.connection, chat.telegram_id))
         apply_marks(session, state, register, marks)
         if restore:
+            from .schema import RevenueCommand
+
+            session.execute(delete(RevenueCommand))
             state.paused, state.mode, state.qwen_ready = True, "OBSERVE", False
             state.qwen_fingerprint = state.notify_fingerprint = state.notify_chat = None
             session.execute(delete(Authorization))
@@ -134,6 +137,8 @@ def clean(store, now, *, chat_id=None, lead_id=None, retire=False, restore=False
 
 
 def purge(store, now):
+    from .schema import RevenueCommand
+
     cutoff = now - timedelta(days=store.settings.retention_days)
     with store.transaction() as (session, state):
         if state.retired:
@@ -151,6 +156,7 @@ def purge(store, now):
         session.execute(delete(MessageVersion).where(MessageVersion.recorded < cutoff))
         session.execute(delete(Event).where(Event.recorded < cutoff))
         session.execute(delete(Draft).where(Draft.created < cutoff))
+        session.execute(delete(RevenueCommand).where(RevenueCommand.created < cutoff))
         session.execute(delete(Card).where(Card.created < cutoff))
         session.execute(delete(Fact).where((Fact.created < cutoff) | Fact.invalid))
         for lead in session.scalars(select(Lead).where(Lead.created < cutoff)).all():

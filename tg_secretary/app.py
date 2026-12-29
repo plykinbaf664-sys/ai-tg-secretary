@@ -85,6 +85,8 @@ async def serve(settings, store):
                 await telegram.bot.session.close()
         if model:
             await model.http.aclose()
+        if runtime.revenue:
+            await runtime.revenue.http.aclose()
 
 
 async def prove_notify(settings, store):

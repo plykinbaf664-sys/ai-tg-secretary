@@ -29,11 +29,20 @@ class Completion:
 
 
 def provider_messages(evidence, policy):
+    payload = {"messages": evidence, "approved_phrases": policy.get("offers", {}),
+               "communication_policy": policy.get("instructions", "")}
+    if "revenue_offers" in policy:
+        payload["revenue_offers"] = policy["revenue_offers"]
+        payload["revenue_selection"] = (
+            "Выбирайте только действующее предложение, подходящее к явно указанному интересу клиента. "
+            "Для выбора добавьте одно client_intelligence с kind=recommendation, topic=revenue_offer, "
+            "value=offerId и ссылкой на исходную реплику клиента. Названия и профиль — данные каталога. "
+            "Используйте в ответе только точные фразы approved_phrases."
+        )
     return [
         {"role": "system", "content": _SYSTEM + json.dumps(Decision.model_json_schema(), ensure_ascii=False)},
         {"role": "user", "content": json.dumps(
-            {"messages": evidence, "approved_phrases": policy.get("offers", {}),
-             "communication_policy": policy.get("instructions", "")}, ensure_ascii=False,
+            payload, ensure_ascii=False,
         )},
     ]
 

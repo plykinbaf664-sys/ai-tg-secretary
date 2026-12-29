@@ -147,6 +147,21 @@ def handle(store, session, state, command, now, connections):
         return reply(f"Источник подтверждён. /context {chat.id}",
                      scope=ReplyScope(chats=((chat.id, chat.version),), leads=((lead.id, chat.id),),
                                       revision=state.revision))
+    if store.settings.revenue_enabled and verb == "/followup-disclosed" and args and not command.callback:
+        from .revenue import FOLLOWUP_DISCLOSURE
+
+        chat = scoped_chat(store, session, state, args[0])
+        if not chat or chat.revenue_opted_out or not state.enabled:
+            return reply("Подтверждение недоступно.")
+        if len(args) == 2 and args[1] == "confirm":
+            chat.revenue_disclosed_at = now
+            log(session, now, "revenue_disclosure_confirmed")
+            return reply("Уведомление подтверждено.", scope=ReplyScope(chats=((chat.id, chat.version),)))
+        return reply(
+            f"{FOLLOWUP_DISCLOSURE}\n\nПосле уведомления клиента подтвердите командой "
+            f"/followup-disclosed {chat.id} confirm.",
+            scope=ReplyScope(chats=((chat.id, chat.version),)),
+        )
     if verb in {"/pause", "/resume", "/context"} and args:
         chat = scoped_chat(store, session, state, args[0])
         if not chat:
@@ -161,6 +176,10 @@ def handle(store, session, state, command, now, connections):
                                    scope=ReplyScope(chats=((chat.id, chat.version),), revision=state.revision))
             return chat_context(session, chat, command, integer(args[1]) if len(args) > 1 else None, now, state.revision)
         chat.paused = verb == "/pause"
+        if chat.paused and store.settings.revenue_enabled:
+            from .revenue import enqueue
+
+            enqueue(session, chat, "owner_hold", now)
         if verb == "/resume":
             chat.manual = False
         store.invalidate_chat(session, chat, close=True)

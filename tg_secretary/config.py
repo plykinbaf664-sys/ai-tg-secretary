@@ -1,6 +1,8 @@
 import re
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,6 +29,10 @@ class Settings(BaseSettings):
     auto_reply_enabled: bool = False
     live_autonomous_approved: bool = False
     enable_network: bool = False
+    revenue_enabled: bool = False
+    revenue_origin: str = ""
+    revenue_token: SecretStr = SecretStr("")
+    revenue_timeout_seconds: int = Field(default=5, ge=1, le=30)
     test_chat_ids: str = ""
     business_chat_ids: str = ""
     business_connection_id: str = ""
@@ -72,6 +78,11 @@ class Settings(BaseSettings):
             raise ValueError("Network requires bot token and independent erasure register")
         if min(self.allowed_chats, default=1) <= 0:
             raise ValueError("Only positive private chat IDs are allowed")
+        if self.revenue_enabled and (
+            not valid_revenue_origin(self.revenue_origin)
+            or not re.fullmatch(r"th1_[A-Za-z0-9_-]+", self.revenue_token.get_secret_value())
+        ):
+            raise ValueError("Revenue integration requires an approved origin and bearer credential")
         return self
 
     @property
@@ -80,3 +91,19 @@ class Settings(BaseSettings):
             int(value.strip()) for ids in (self.test_chat_ids, self.business_chat_ids)
             for value in ids.split(",") if value.strip()
         }
+
+
+def valid_revenue_origin(value):
+    if not value or re.search(r"[\\\s\x00-\x1f\x7f]", value):
+        return False
+    try:
+        url = urlsplit(value)
+        port = url.port
+        if (not url.hostname or url.username is not None or url.password is not None
+                or url.path not in ("", "/") or "?" in value or "#" in value):
+            return False
+        if url.scheme == "https":
+            return port != 0
+        return url.scheme == "http" and port != 0 and ip_address(url.hostname).is_loopback
+    except ValueError:
+        return False

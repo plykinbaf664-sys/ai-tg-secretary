@@ -9,11 +9,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .handoff import PATH, threads_handler
 from .erase import purge
+from .revenue import Revenue, REVISION_ACTIONS, command, finish_command, next_command, prepare_command
 from .schema import Audit, Draft, Part
 from .telegram import Outcome, OwnerCommand, PollingConflict, PollingFailure, utc_now
 from .work import (
     begin_generation, begin_notification, begin_send, finish_generation, finish_notification, finish_send,
-    generation_due, send_due,
+    generation_due, send_current, send_due, send_scope,
     begin_owner_proposal, finish_owner_proposal,
 )
 
@@ -29,13 +30,15 @@ class StorageUnavailable(PollingConflict):
 
 
 class Runtime:
-    def __init__(self, store, telegram=None, qwen=None, notify=None, clock=utc_now, *, storage_proof=None):
+    def __init__(self, store, telegram=None, qwen=None, notify=None, clock=utc_now, *, storage_proof=None, revenue=None):
         self.store, self.telegram, self.qwen, self.notify = store, telegram, qwen, notify
         self.clock = clock
         self.gate = asyncio.Lock()
         self.state = State()
         self.storage_proof = storage_proof
         self.owner_replies = asyncio.Queue(maxsize=256)
+        self.revenue = (revenue or Revenue(store.settings)) if store.settings.revenue_enabled else None
+        self.revenue_gate = asyncio.Lock()
 
     def storage_ready(self):
         if not self.storage_proof:
@@ -102,13 +105,15 @@ class Runtime:
             return False
         chat, connection = candidate
         fresh = await self.telegram.connection(connection)
+        catalogue = await self.revenue.catalogue() if self.revenue else None
         async with self.gate:
             self.require_storage()
-            generation = begin_generation(self.store, chat, fresh, self.clock())
+            generation = begin_generation(self.store, chat, fresh, self.clock(), catalogue=catalogue)
         if generation:
             completion = await self.qwen.complete(generation.evidence, generation.policy)
+            current_catalogue = await self.revenue.catalogue() if generation.catalogue and completion.decision else None
             async with self.gate:
-                finish_generation(self.store, generation, completion, self.clock())
+                finish_generation(self.store, generation, completion, self.clock(), catalogue=current_catalogue)
         return True
 
     async def send_once(self):
@@ -118,15 +123,65 @@ class Runtime:
             return False
         draft, connection = candidate
         fresh = await self.telegram.connection(connection)
+        reservation = await self.reply_request(draft) if self.revenue else None
         async with self.gate:
             self.require_storage()
-            target = begin_send(self.store, draft, fresh, self.clock())
+            target = begin_send(self.store, draft, fresh, self.clock(), reservation=reservation)
             if target is None:
                 return False
+        if reservation is not None:
+            status, result = await self.revenue.post(reservation)
+            reserved = (status == 200 and result and result.get("status") == "reserved"
+                        and result.get("reservationId") == reservation["commandId"])
+            async with self.gate:
+                if not reserved:
+                    ambiguous = (status is None or status == 200 or
+                                 bool(result and result.get("status") == "reservation_replayed"))
+                    outcome = Outcome("unknown" if ambiguous else "failed", "revenue_reply_not_admitted")
+                    finish_send(self.store, draft, outcome, self.clock(), reservation=reservation, settle=ambiguous)
+                    return False
+                if not send_current(self.store, draft, target, fresh, self.clock()) or (
+                    self.store.settings.enable_network and not self.storage_ready()
+                ):
+                    outcome = Outcome("failed", "send_not_authorized")
+                    finish_send(self.store, draft, outcome, self.clock(), reservation=reservation, settle=True)
+                    return False
         outcome = await safe_send(self.telegram, target)
         async with self.gate:
-            finish_send(self.store, draft, outcome, self.clock())
+            finish_send(self.store, draft, outcome, self.clock(), reservation=reservation, settle=True)
         return True
+
+    async def reply_request(self, draft):
+        telegram_id = send_scope(self.store, draft)
+        if telegram_id is None:
+            return None
+        case, catalogue = await asyncio.gather(self.revenue.case(telegram_id), self.revenue.catalogue())
+        if not case or not catalogue or not case.get("lastInboundMessageId"):
+            return None
+        return command("reserve_reply", telegram_id, expectedRevision=case["revision"],
+                       messageId=case["lastInboundMessageId"], catalogueVersion=catalogue.version)
+
+    async def revenue_once(self):
+        if not self.revenue:
+            return False
+        async with self.revenue_gate:
+            self.require_storage()
+            event = next_command(self.store, self.clock())
+            if not event:
+                return False
+            case = catalogue = None
+            if event.action in REVISION_ACTIONS:
+                if "expectedRevision" not in event.payload:
+                    case = await self.revenue.case(event.payload["telegramId"])
+                if event.catalogue_version:
+                    catalogue = await self.revenue.catalogue()
+            async with self.gate:
+                self.require_storage()
+                payload = prepare_command(self.store, event, self.clock(), case, catalogue)
+            if payload is not None:
+                status, value = await self.revenue.post(payload)
+                finish_command(self.store, event.sequence, self.clock(), status, value)
+            return True
 
     async def notify_once(self):
         async with self.gate:
@@ -215,6 +270,7 @@ class Runtime:
                 continue
             if self.state.polling == "polling":
                 try:
+                    await self.revenue_once()
                     await self.generation_once()
                     await self.propose_once()
                     await self.send_once()

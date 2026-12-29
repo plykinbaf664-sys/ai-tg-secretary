@@ -565,3 +565,23 @@ def test_app_role_cannot_create_objects(store):
     with pytest.raises(ProgrammingError):
         with store.engine.begin() as conn:
             conn.execute(text("CREATE TABLE forbidden_test_schema (id integer)"))
+
+
+def test_revenue_retry_revalidates_an_edited_source(store):
+    from tg_secretary.revenue import enqueue, finish_command, prepare_command
+    from tg_secretary.schema import RevenueCommand
+
+    setup(store)
+    save(store, incoming(2, "Разрешаю связаться со мной позднее."))
+    local_chat = chat_id(store)
+    with store.transaction() as (session, _):
+        chat = session.get(Chat, local_chat)
+        enqueue(session, chat, "permission", NOW, source=2)
+    request, = rows(store, RevenueCommand)
+    expected = prepare_command(store, request, NOW, {"revision": 1, "lastInboundMessageId": "2"})
+    assert expected["expectedRevision"] == 1 and expected["messageId"] == "2"
+    finish_command(store, request.sequence, NOW, None, None)
+    assert prepare_command(store, request, LATER) == expected
+    save(store, incoming(2, "Я передумал.", changed=LATER), at=LATER)
+    assert prepare_command(store, request, LATER) is None
+    assert rows(store, RevenueCommand)[0].state == "rejected"

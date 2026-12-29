@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from .context import facts_for, history, lead_for
 from .policy import split_text
-from .schema import Audit, Authorization, Budget, Card, Chat, Control, Draft, Event, Fact, Lead, LinkCode, Message, MessageVersion, Part
+from .revenue import enqueue as enqueue_revenue, received as revenue_received
+from .schema import (Audit, Authorization, Budget, Card, Chat, Control, Draft, Event, Fact, Lead, LinkCode, Message,
+                     MessageVersion, Part, RevenueCommand)
 from .telegram import Business, CODE_PATTERN, Connection, Deletion, LINK_COMMAND, Outcome, OwnerCommand, OwnerReply, ReplyScope
 
 PENDING = ("generating", "proposed", "queued", "retry")
@@ -42,7 +44,7 @@ class Store:
 
     def ready(self):
         with self.engine.connect() as conn:
-            return conn.scalar(text("SELECT version_num FROM alembic_version")) == "v1_foundation"
+            return conn.scalar(text("SELECT version_num FROM alembic_version")) == "v1_revenue_bridge"
 
     def storage_cluster_identity(self):
         with self.engine.connect() as connection:
@@ -96,6 +98,8 @@ class Store:
             session.execute(update(Part).where(Part.state == "sending")
                             .values(state="unknown", reason="telegram_delivery_unknown"))
             session.execute(update(Draft).where(Draft.owner_delivery == "sending").values(owner_delivery="unknown"))
+            session.execute(update(RevenueCommand).where(RevenueCommand.state == "awaiting_outcome")
+                            .values(state="queued", due=now))
             for draft in session.scalars(select(Draft).where(Draft.state == "generating")):
                 draft.state = "failed"
                 draft.reason = "generation_interrupted"
@@ -233,7 +237,16 @@ class Store:
             chat.username = CODE_PATTERN.sub("[код скрыт]", event.username or "") or None
         message = session.get(Message, (chat.id, event.message_id))
         incoming = event.author == "client"
+        known_client = message is not None and message.author == "client"
         raw = event.text or ""
+        if (self.settings.revenue_enabled and incoming and event.changed is None and message is None
+                and event.message_id > 0 and event.sent <= now
+                and event.sent >= now - timedelta(days=self.settings.retention_days)
+                and revenue_received(session, chat, event, now)):
+            self.record_message(session, chat, replace(event, text=None), message, now, restricted=True)
+            chat.last_incoming = max(filter(None, [chat.last_incoming, event.sent]))
+            self.invalidate_chat(session, chat, close=True)
+            return "revenue_command", chat.id, None
         if LINK_COMMAND.match(raw):
             if incoming and (message is None or not message.deleted):
                 reply = self.present_code(session, state, chat, raw, now)
@@ -259,6 +272,8 @@ class Store:
             chat.manual = True
             self.invalidate_chat(session, chat, close=True)
             log(session, now, "manual_takeover")
+            if self.settings.revenue_enabled and event.message_id > 0 and event.sent <= now:
+                enqueue_revenue(session, chat, "owner_hold", now, source=event.message_id)
         elif incoming and event.changed is None:
             if event.sent <= now:
                 chat.last_incoming = max(filter(None, [chat.last_incoming, event.sent]))
@@ -270,6 +285,8 @@ class Store:
             chat.batch_ids = [*chat.batch_ids, event.message_id]
         elif incoming and event.changed and message is not None:
             self.invalidate_evidence(session, chat, {event.message_id})
+            if self.settings.revenue_enabled and known_client and event.message_id > 0:
+                enqueue_revenue(session, chat, "invalidate_evidence", now, messageId=str(event.message_id))
             if message.author == "client":
                 self.invalidate_chat(session, chat)
         elif event.changed:
@@ -304,6 +321,8 @@ class Store:
                 session.add(message)
             if message.deleted:
                 continue
+            if self.settings.revenue_enabled and message.author == "client" and message_id > 0:
+                enqueue_revenue(session, chat, "invalidate_evidence", now, messageId=str(message_id))
             message.version += 1
             message.deleted, message.text, message.attachment = True, None, None
             changed.add(message_id)
