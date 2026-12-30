@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from .context import facts_for, history, lead_for
 from .policy import split_text
-from .revenue import enqueue as enqueue_revenue, received as revenue_received
+from .revenue import connection_fingerprint, enqueue as enqueue_revenue, received as revenue_received
 from .schema import (Audit, Authorization, Budget, Card, Chat, Control, Draft, Event, Fact, Lead, LinkCode, Message,
                      MessageVersion, Part, RevenueCommand)
 from .telegram import Business, CODE_PATTERN, Connection, Deletion, LINK_COMMAND, Outcome, OwnerCommand, OwnerReply, ReplyScope
@@ -44,7 +44,7 @@ class Store:
 
     def ready(self):
         with self.engine.connect() as conn:
-            return conn.scalar(text("SELECT version_num FROM alembic_version")) == "v1_revenue_bridge"
+            return conn.scalar(text("SELECT version_num FROM alembic_version")) == "v1_revenue_ownership"
 
     def storage_cluster_identity(self):
         with self.engine.connect() as connection:
@@ -266,14 +266,22 @@ class Store:
             event = replace(event, author="secretary")
         elif event.author in {"owner", "secretary"} and self.reconcile(session, chat, event):
             event = replace(event, author="secretary")
+        account_echo = (self.settings.revenue_enabled and event.author != "secretary"
+                        and (event.shared_outbound or event.author == "owner"))
+        if account_echo:
+            event = replace(event, author="unknown")
         if not self.record_message(session, chat, event, message, now):
             return "duplicate_message", chat.id, None
-        if event.author == "owner" and event.changed is None:
+        if account_echo and message is None:
+            self.invalidate_chat(session, chat, close=True)
+            if event.message_id > 0:
+                enqueue_revenue(session, chat, "account_activity", now, source=event.message_id,
+                                connectionFingerprint=connection_fingerprint(event.connection),
+                                providerMessageId=str(event.message_id))
+        elif event.author == "owner" and event.changed is None:
             chat.manual = True
             self.invalidate_chat(session, chat, close=True)
             log(session, now, "manual_takeover")
-            if self.settings.revenue_enabled and event.message_id > 0 and event.sent <= now:
-                enqueue_revenue(session, chat, "owner_hold", now, source=event.message_id)
         elif incoming and event.changed is None:
             if event.sent <= now:
                 chat.last_incoming = max(filter(None, [chat.last_incoming, event.sent]))
@@ -359,7 +367,7 @@ class Store:
             draft.provider_id, draft.state, draft.reason = event.message_id, "sent", "telegram_reflected"
             chat.replied = True
             return True
-        # An owner message without bot metadata is manual even if its wording matches.
+        # Business sender metadata establishes a bot echo. Shared-account echoes require Revenue evidence.
         return event.author == "secretary"
 
     def client_authorization(self, session, chat, raw, message_id, now):

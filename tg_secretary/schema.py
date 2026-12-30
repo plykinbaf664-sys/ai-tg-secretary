@@ -145,6 +145,7 @@ class Draft(Base):
     provider_id: Mapped[int | None] = mapped_column(BigInteger)
     approved_hash: Mapped[str | None] = mapped_column(String(64))
     revenue_catalogue: Mapped[str | None] = mapped_column(String(64))
+    revenue_ownership_epoch: Mapped[int | None] = mapped_column(Integer)
     owner_delivery: Mapped[str | None] = mapped_column(String(16))
     owner_due: Mapped[datetime | None] = mapped_column(time_type)
     owner_retries: Mapped[int] = mapped_column(Integer, default=0)

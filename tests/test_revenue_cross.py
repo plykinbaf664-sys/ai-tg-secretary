@@ -6,15 +6,17 @@ import os
 from uuid import uuid4
 from urllib.parse import urlsplit
 
+from aiogram.types import Update
 import httpx
 import pytest
 from pydantic import SecretStr
 
 from tg_secretary.config import Settings
+from tg_secretary.revenue import connection_fingerprint
 from tg_secretary.runtime import Runtime
 from tg_secretary.schema import Chat, Draft, RevenueCommand
 from tg_secretary.store import Store
-from tg_secretary.telegram import Deletion, Envelope, Outcome
+from tg_secretary.telegram import Deletion, Envelope, Outcome, normalize
 from test_acceptance import FRESH, approve, command, completion, incoming, rows, save
 
 
@@ -72,9 +74,10 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
     secretary_key = os.environ["REVENUE_E2E_SECRETARY_TOKEN"]
     owner_key = os.environ["REVENUE_E2E_OWNER_TOKEN"]
     sales_key = os.environ["REVENUE_E2E_SALES_TOKEN"]
+    receipt_key = os.environ["REVENUE_E2E_DOT_RECEIPT_TOKEN"]
     offer_id = os.environ["REVENUE_E2E_OFFER_ID"]
     settings = Settings(
-        database_url=qa_url, telegram_owner_id=71, test_chat_ids="101",
+        database_url=qa_url, telegram_owner_id=71, test_chat_ids="101,102,103,104",
         qwen_base_url="https://synthetic.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
         silence_seconds=2, series_seconds=6, qwen_input_tokens=16000,
         revenue_enabled=True, revenue_origin=origin, revenue_token=SecretStr(secretary_key),
@@ -98,18 +101,30 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
         assert await runtime.poll_once() == 1
         await drain()
 
-    async def client_message(message_id, body, author="client", changed=None):
-        await update(incoming(message_id, body, at=clock(), author=author, changed=changed))
+    async def client_message(message_id, body, author="client", changed=None, chat=101):
+        await update(incoming(message_id, body, chat=chat, at=clock(), author=author, changed=changed))
 
-    async def shared_case(client, key=secretary_key, status=200):
-        result = await client.get(path, params={"view": "case", "telegramId": "101"},
+    async def foreign_echo(message_id, body, chat=101):
+        envelope = normalize(Update.model_validate({
+            "update_id": 42, "business_message": {
+                "message_id": message_id, "date": int(clock().timestamp()), "business_connection_id": FRESH.id,
+                "chat": {"id": chat, "type": "private"}, "text": body,
+                "from": {"id": 71, "is_bot": False, "first_name": "Synthetic"},
+                "sender_business_bot": {"id": 701, "is_bot": True, "first_name": "Synthetic Bot"},
+            },
+        }), 71, 700)
+        assert envelope.event.author == "other_bot" and envelope.event.shared_outbound
+        await update(envelope.event)
+
+    async def shared_case(client, key=secretary_key, status=200, telegram_id="101"):
+        result = await client.get(path, params={"view": "case", "telegramId": telegram_id},
                                   headers={"Authorization": f"Bearer {key}"})
         assert result.status_code == status
         return result.json()
 
-    async def actor_command(client, key, action, **fields):
+    async def actor_command(client, key, action, telegram_id="101", **fields):
         result = await client.post(path, headers={"Authorization": f"Bearer {key}"},
-                                   json={"action": action, "telegramId": "101",
+                                   json={"action": action, "telegramId": telegram_id,
                                          "commandId": str(uuid4()), **fields})
         return result.status_code, result.json()
 
@@ -136,6 +151,7 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
             await client_message(2, "Меня интересует обучение.")
             opened = await shared_case(client)
             assert opened["lastInboundAt"] and opened["permissionAt"] is None
+            assert opened["dialogueOwner"] == "secretary" and opened["secretaryAllowed"]
             clock.advance()
             assert await runtime.generation_once()
             await drain()
@@ -224,18 +240,35 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
             })
             assert proposal["status"] == "applied"
 
+            assert (await shared_case(client))["dialogueOwner"] == "secretary"
+            receipt = {"expectedRevision": proposal["revision"],
+                       "connectionFingerprint": connection_fingerprint(FRESH.id), "providerMessageId": "5"}
+            assert (await actor_command(client, sales_key, "dot_receipt", **receipt))[0] == 403
+            assert (await actor_command(client, receipt_key, "dot_receipt", **receipt))[0] == 200
+            assert (await shared_case(client))["status"] == "contact_pending"
             clock.advance()
-            await client_message(5, "Возвращаюсь к обсуждению обучения")
+            await foreign_echo(5, draft_for_owner)
+            assert (await shared_case(client))["dialogueOwner"] == "dot"
+            assert not rows(store, Chat)[0].manual
+
+            clock.advance()
+            await client_message(6, "Возвращаюсь к обсуждению обучения")
             reopened = await shared_case(client)
-            assert reopened["status"] == "open" and reopened["nextAction"] is None
-            assert not (await sales_cli("assigned"))["cases"]
+            assert reopened["lastInboundMessageId"] == "6" and reopened["nextAction"] is None
+            assert reopened["dialogueOwner"] == "dot" and not reopened["secretaryAllowed"]
+            assert (await sales_cli("assigned"))["cases"][0]["telegramId"] == "101"
+            clock.advance()
+            # The inbound has been stored both locally and in Revenue. Qwen is still untouched.
+            assert await runtime.generation_once()
+            assert len(model.policies) == 1
             assert not await runtime.send_once()
             assert len(telegram.delivered) == 1
 
             clock.advance()
-            await client_message(6, "Владелец берёт диалог", author="owner")
+            await foreign_echo(7, draft_for_owner)
             held = await shared_case(client)
-            assert held["status"] == "owner_hold"
+            assert held["status"] == "owner_hold" and held["dialogueOwner"] == "dot"
+            assert held["history"][-1]["accountActivity"] == "unattributed"
             release, _ = await actor_command(client, owner_key, "release", expectedRevision=held["revision"])
             assert release == 200
             assert (await shared_case(client))["status"] == "open"
@@ -249,10 +282,10 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
             assert erased_qualification["direction"] is None and erased_qualification["offerId"] is None
 
             clock.advance()
-            await client_message(7, "Не пишите мне.")
+            await client_message(8, "Не пишите мне.")
             stopped = await shared_case(client)
             assert stopped["status"] == "opted_out"
-            await client_message(7, "Не пишите мне.")
+            await client_message(8, "Не пишите мне.")
             assert rows(store, Chat)[0].revenue_opted_out
             assert all(item["telegramId"] != "101" for item in (await sales_cli("queue"))["cases"])
             assert not await runtime.send_once()
@@ -261,7 +294,67 @@ async def test_one_customer_through_real_runtime_revenue_http_and_sales_cli(qa_u
             assert chronology.count("invalidate_evidence") == 2
             assert chronology.count("opt_out") == 1
             assert chronology[-2:] == ["opt_out", "inbound"]
-            assert "schedule_followup" in chronology and "propose" in chronology and "owner_hold" in chronology
+            assert "schedule_followup" in chronology and "propose" in chronology
+            assert chronology.count("account_activity") == 2
+            assert len(telegram.delivered) == 1
+
+            registered, _ = await actor_command(
+                client, receipt_key, "dot_receipt", telegram_id="102", expectedRevision=0,
+                connectionFingerprint=connection_fingerprint(FRESH.id), providerMessageId="1",
+            )
+            assert registered == 200
+            clock.advance()
+            await foreign_echo(1, "Синтетический первый контакт", chat=102)
+            await client_message(2, "/consent qwen message_text 30d", chat=102)
+            await client_message(3, "Меня интересует обучение.", chat=102)
+            first_reply = await shared_case(client, telegram_id="102")
+            assert first_reply["dialogueOwner"] == "dot" and first_reply["lastInboundMessageId"] == "3"
+            clock.advance()
+            assert await runtime.generation_once()
+            assert len(model.policies) == 1
+            assert not await runtime.send_once()
+            assert len(telegram.delivered) == 1
+
+            async def takeover_and_return(telegram_id):
+                before = await shared_case(client, telegram_id=telegram_id)
+                status, takeover = await actor_command(client, owner_key, "takeover", telegram_id=telegram_id,
+                                                       expectedRevision=before["revision"])
+                assert status == 200
+                status, _ = await actor_command(client, owner_key, "release", telegram_id=telegram_id,
+                                                expectedRevision=takeover["revision"])
+                assert status == 200
+                after = await shared_case(client, telegram_id=telegram_id)
+                assert after["secretaryAllowed"] and after["lastInboundMessageId"] == before["lastInboundMessageId"]
+                assert after["ownershipEpoch"] > before["ownershipEpoch"]
+
+            await client_message(1, "/consent qwen message_text 30d", chat=103)
+            await client_message(2, "Меня интересует обучение.", chat=103)
+            clock.advance()
+            complete = model.complete
+
+            async def interrupted(evidence, policy):
+                reply = await complete(evidence, policy)
+                await takeover_and_return("103")
+                return reply
+
+            model.complete = interrupted
+            assert await runtime.generation_once()
+            draft = next(item for item in rows(store, Draft) if item.reason == "revenue_ownership_changed")
+            assert draft.state == "stale"
+            model.complete = complete
+
+            await client_message(1, "/consent qwen message_text 30d", chat=104)
+            await client_message(2, "Меня интересует обучение.", chat=104)
+            clock.advance()
+            assert await runtime.generation_once()
+            await drain()
+            chat = next(item for item in rows(store, Chat) if item.telegram_id == 104)
+            draft = next(item for item in rows(store, Draft) if item.chat_id == chat.id)
+            assert draft.state == "proposed"
+            assert (await shared_case(client, telegram_id="104"))["ownershipEpoch"] == draft.revenue_ownership_epoch
+            await takeover_and_return("104")
+            approve(store, draft.id, at=clock())
+            assert not await runtime.send_once()
             assert len(telegram.delivered) == 1
     finally:
         store.engine.dispose()

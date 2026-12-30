@@ -49,6 +49,7 @@ class Business:
     name: str | None = None
     username: str | None = None
     plain_text: bool = True
+    shared_outbound: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +167,7 @@ def normalize(update: Update, owner: int, bot_id: int) -> Envelope:
             sender.full_name if sender and author == "client" else None,
             sender.username if sender and author == "client" else None,
             bool(message.text and not message.forward_origin and not message.is_automatic_forward),
+            shared_outbound=bool(via or (sender and sender.id == owner)),
         )
     return Envelope(update.update_id, event)
 

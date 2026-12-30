@@ -9,7 +9,7 @@ from .cards import enqueue, reason_text, render_card
 from .context import context_for, facts_for, lead_for
 from .policy import checked_answer, local_risk, small_talk, supports_value, validate_decision
 from .qwen import provider_messages, upper_bound
-from .revenue import enqueue as enqueue_revenue, has_pending, latest_client
+from .revenue import enqueue as enqueue_revenue, has_pending, latest_client, secretary_owns
 from .schema import Audit, Budget, Card, Chat, Draft, Fact, Message, Part, RevenueCommand
 from .store import digest, log, new_id
 from .telegram import CODE_PATTERN, Outcome, Target
@@ -73,10 +73,10 @@ def generation_due(store, now):
             return None
         chat = session.scalar(select(Chat).where(Chat.batch_due <= now, Chat.connection == state.connection)
                               .order_by(Chat.batch_due, Chat.id).limit(1))
-        return (chat.id, chat.connection) if chat else None
+        return (chat.id, chat.connection, chat.telegram_id) if chat else None
 
 
-def begin_generation(store, candidate, fresh, now, *, catalogue=None):
+def begin_generation(store, candidate, fresh, now, *, catalogue=None, case=None):
     settings = store.settings
     with store.transaction() as (session, state):
         chat = session.get(Chat, candidate)
@@ -86,6 +86,15 @@ def begin_generation(store, candidate, fresh, now, *, catalogue=None):
             chat.batch_start = chat.batch_due = None
             chat.batch_ids = []
             return None
+        if settings.revenue_enabled:
+            if has_pending(session, chat.id) or case is None:
+                chat.batch_due = now + timedelta(seconds=5)
+                return None
+            if (not secretary_owns(case) or chat.manual or chat.paused or state.paused
+                    or case.get("lastInboundMessageId") != str(latest_client(session, chat.id))):
+                chat.batch_start = chat.batch_due = None
+                chat.batch_ids = []
+                return None
         series = session.scalars(select(Message).where(
             Message.chat_id == chat.id, Message.id.in_(chat.batch_ids), ~Message.deleted, Message.author == "client",
         ).order_by(Message.sent, Message.id)).all()
@@ -112,7 +121,8 @@ def begin_generation(store, candidate, fresh, now, *, catalogue=None):
         draft = Draft(id=new_id(), chat_id=chat.id, version=chat.version, revision=state.revision,
                       mode=state.mode, state="generating", evidence=evidence, created=now,
                       expires=now + timedelta(seconds=settings.draft_seconds), due=now, first=not chat.seen,
-                      revenue_catalogue=catalogue.version if catalogue is not None else None)
+                      revenue_catalogue=catalogue.version if catalogue is not None else None,
+                      revenue_ownership_epoch=case["ownershipEpoch"] if settings.revenue_enabled else None)
         session.add(draft)
         session.flush()
         reason = local_risk(current)
@@ -187,7 +197,7 @@ def store_intelligence(session, chat, items, evidence, now):
                          status=status, evidence=item.evidence, created=now))
 
 
-def finish_generation(store, generation, completion, now, *, catalogue=None):
+def finish_generation(store, generation, completion, now, *, catalogue=None, case=None):
     with store.transaction() as (session, state):
         draft = session.get(Draft, generation.id)
         if not draft:
@@ -200,6 +210,12 @@ def finish_generation(store, generation, completion, now, *, catalogue=None):
                 or not store.authorized(session, chat, now) or state.retired):
             if draft.state == "generating":
                 draft.state, draft.reason = "stale", "authorization_or_snapshot_expired"
+            return
+        if store.settings.revenue_enabled and (
+                not secretary_owns(case) or case["ownershipEpoch"] != draft.revenue_ownership_epoch
+                or case.get("lastInboundMessageId") != str(latest_client(session, chat.id))
+                or chat.manual or chat.paused or state.paused or chat.revenue_opted_out or has_pending(session, chat.id)):
+            draft.state, draft.reason = "stale", "revenue_ownership_changed"
             return
         current = "\n".join(item["text"] for item in draft.evidence if item["text"])[:2500]
         if draft.expires <= now:
@@ -306,7 +322,7 @@ def send_scope(store, candidate):
         chat = session.get(Chat, draft.chat_id) if draft else None
         if (chat and chat.connection == state.connection and chat.telegram_id in store.settings.allowed_chats
                 and not chat.revenue_opted_out and not has_pending(session, chat.id)):
-            return chat.telegram_id
+            return chat.telegram_id, draft.revenue_ownership_epoch
     return None
 
 
@@ -339,6 +355,7 @@ def begin_send(store, candidate, fresh, now, *, reservation=None):
                 return None
             if (not reservation or reservation["telegramId"] != str(chat.telegram_id)
                     or reservation["catalogueVersion"] != draft.revenue_catalogue
+                    or reservation["ownershipEpoch"] != draft.revenue_ownership_epoch
                     or reservation["messageId"] != str(latest_client(session, chat.id))):
                 code = "revenue_reply_unavailable"
         if code:

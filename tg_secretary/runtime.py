@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .handoff import PATH, threads_handler
 from .erase import purge
-from .revenue import Revenue, REVISION_ACTIONS, command, finish_command, next_command, prepare_command
+from .revenue import Revenue, REVISION_ACTIONS, command, finish_command, next_command, prepare_command, secretary_owns
 from .schema import Audit, Draft, Part
 from .telegram import Outcome, OwnerCommand, PollingConflict, PollingFailure, utc_now
 from .work import (
@@ -103,17 +103,25 @@ class Runtime:
         candidate = generation_due(self.store, self.clock())
         if not candidate:
             return False
-        chat, connection = candidate
-        fresh = await self.telegram.connection(connection)
-        catalogue = await self.revenue.catalogue() if self.revenue else None
+        chat, connection, telegram_id = candidate
+        case = catalogue = None
+        if self.revenue:
+            fresh, catalogue = await asyncio.gather(self.telegram.connection(connection), self.revenue.catalogue())
+            case = await self.revenue.case(telegram_id)
+        else:
+            fresh = await self.telegram.connection(connection)
         async with self.gate:
             self.require_storage()
-            generation = begin_generation(self.store, chat, fresh, self.clock(), catalogue=catalogue)
+            generation = begin_generation(self.store, chat, fresh, self.clock(), catalogue=catalogue, case=case)
         if generation:
             completion = await self.qwen.complete(generation.evidence, generation.policy)
-            current_catalogue = await self.revenue.catalogue() if generation.catalogue and completion.decision else None
+            current_catalogue = current_case = None
+            if self.revenue:
+                current_case, current_catalogue = await asyncio.gather(
+                    self.revenue.case(telegram_id), self.revenue.catalogue())
             async with self.gate:
-                finish_generation(self.store, generation, completion, self.clock(), catalogue=current_catalogue)
+                finish_generation(self.store, generation, completion, self.clock(),
+                                  catalogue=current_catalogue, case=current_case)
         return True
 
     async def send_once(self):
@@ -133,6 +141,17 @@ class Runtime:
             status, result = await self.revenue.post(reservation)
             reserved = (status == 200 and result and result.get("status") == "reserved"
                         and result.get("reservationId") == reservation["commandId"])
+            shared_current = False
+            if reserved:
+                case = await self.revenue.case(reservation["telegramId"])
+                if case and isinstance(case.get("replyState"), dict):
+                    shared_current = (case.get("status") == "reply_pending"
+                                      and case.get("revision") == result.get("revision")
+                                      and case.get("dialogueOwner") == "secretary"
+                                      and case.get("ownershipEpoch") == reservation["ownershipEpoch"]
+                                      and case.get("lastInboundMessageId") == reservation["messageId"]
+                                      and case["replyState"].get("status") == "reserved"
+                                      and case["replyState"].get("reservationId") == reservation["commandId"])
             async with self.gate:
                 if not reserved:
                     ambiguous = (status is None or status == 200 or
@@ -140,7 +159,7 @@ class Runtime:
                     outcome = Outcome("unknown" if ambiguous else "failed", "revenue_reply_not_admitted")
                     finish_send(self.store, draft, outcome, self.clock(), reservation=reservation, settle=ambiguous)
                     return False
-                if not send_current(self.store, draft, target, fresh, self.clock()) or (
+                if not shared_current or not send_current(self.store, draft, target, fresh, self.clock()) or (
                     self.store.settings.enable_network and not self.storage_ready()
                 ):
                     outcome = Outcome("failed", "send_not_authorized")
@@ -152,13 +171,15 @@ class Runtime:
         return True
 
     async def reply_request(self, draft):
-        telegram_id = send_scope(self.store, draft)
-        if telegram_id is None:
+        scope = send_scope(self.store, draft)
+        if scope is None:
             return None
+        telegram_id, ownership_epoch = scope
         case, catalogue = await asyncio.gather(self.revenue.case(telegram_id), self.revenue.catalogue())
-        if not case or not catalogue or not case.get("lastInboundMessageId"):
+        if (not secretary_owns(case) or not catalogue or not case.get("lastInboundMessageId")
+                or case["ownershipEpoch"] != ownership_epoch):
             return None
-        return command("reserve_reply", telegram_id, expectedRevision=case["revision"],
+        return command("reserve_reply", telegram_id, expectedRevision=case["revision"], ownershipEpoch=ownership_epoch,
                        messageId=case["lastInboundMessageId"], catalogueVersion=catalogue.version)
 
     async def revenue_once(self):

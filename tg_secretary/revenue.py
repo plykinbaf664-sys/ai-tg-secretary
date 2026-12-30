@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 import re
 from uuid import UUID, uuid4
@@ -22,13 +23,22 @@ FOLLOWUP_DISCLOSURE = (
     "Ваш Telegram ID, время и статус обращения используются в Revenue для организации контакта. "
     "Отказаться можно командой /stop."
 )
-ACCEPTED = {"applied", "out_of_order", "already_opted_out", "already_settled"}
+ACCEPTED = {"applied", "out_of_order", "already_opted_out", "already_settled", "already_recorded"}
 REVISION_ACTIONS = {"qualify", "permission", "schedule_followup"}
 PENDING = {"queued", "awaiting_outcome"}
 EXPLICIT_OPT_OUT = {
     "/stop", "/unsubscribe", "не пишите мне", "больше не пишите", "больше не пишите мне",
     "не связывайтесь со мной", "больше не связывайтесь со мной",
 }
+
+
+def connection_fingerprint(connection):
+    return sha256(connection.encode("utf-8")).hexdigest()
+
+
+def secretary_owns(case):
+    return bool(case and case.get("dialogueOwner") == "secretary" and case.get("secretaryAllowed") is True
+                and type(case.get("ownershipEpoch")) is int and case["ownershipEpoch"] >= 0)
 
 
 def utc_string(value):
@@ -237,7 +247,7 @@ def prepare_command(store, event, now, case=None, catalogue=None):
 
 
 def finish_command(store, sequence, now, status, value):
-    from .store import log
+    from .store import Store, log
 
     with store.transaction() as (session, _):
         record = session.get(RevenueCommand, sequence)
@@ -245,6 +255,11 @@ def finish_command(store, sequence, now, status, value):
             return
         if status == 200 and value and value.get("status") in ACCEPTED:
             record.state = "applied"
+            if record.action == "account_activity" and value.get("accountActivity") == "unattributed":
+                chat = session.get(Chat, record.chat_id)
+                chat.manual = True
+                Store.invalidate_chat(session, chat, close=True)
+                log(session, now, "shared_account_activity_unattributed")
         elif status in (404, 409) and value:
             record.state = "rejected"
             log(session, now, "revenue_command_rejected")
